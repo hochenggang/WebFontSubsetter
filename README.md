@@ -2,7 +2,14 @@
 
 在网页上挑一个服务器上的字体、粘贴要保留的字符，立刻拿到裁剪后的字体文件（TTF / WOFF2），并自动生成带 `unicode-range` 的 `@font-face` CSS。
 
-无数据库、无后台服务、不依赖 Python / Node.js / Composer 等运行时。子集化引擎 HarfBuzz（经 [go-hbsubset](https://github.com/pgaskin/go-hbsubset) 纯 Go 绑定）编译进单个静态 ELF，整个部署物就是 **一个 `index.php` + 若干 PHP 模块 + 一个二进制**。
+无数据库、无后台服务、不依赖 Python / Node.js / Composer 等运行时。子集化引擎 HarfBuzz（经 [go-hbsubset](https://github.com/pgaskin/go-hbsubset) 纯 Go 绑定）编译进单个静态可执行文件，因此同一个引擎有两种交付形态：
+
+| 形态 | 适合 | 发行资产 |
+|---|---|---|
+| **PHP Web 站点** | 想在浏览器里交互裁剪，或让前端直接 POST | `font-subsetter-linux-amd64-php-web.zip` |
+| **独立 CLI** | 已有字体处理流程，只要一个能跑的命令 | `font-subset-<平台>.tar.gz` / `.zip`，六种平台 |
+
+两者用的是**同一个二进制**：Web 包只是把 CLI 放进 `bin/` 再由 PHP 调用。只需要按字符集裁剪的程序与 AI Agent，直接下 CLI 资产，不必为它部署一套 PHP。
 
 ```text
 浏览器 ──POST font/format/text──▶ index.php ──临时文件──▶ bin/font-subset (Go)
@@ -23,16 +30,17 @@
 | 人机校验 | 可选接入 Cloudflare Turnstile；不配置 key 时页面与后端完全不出现该功能 |
 | 依赖 | PHP 7.4+，`exec()` 未被禁用，x86_64 Linux |
 
-## 一键部署
+## 部署 PHP Web 站点
 
-发行包为 **Linux x86_64** 静态二进制，适用于 DirectAdmin / cPanel 等共享主机。
+发行包为 **Linux x86_64** 静态二进制，适用于 DirectAdmin / cPanel 等共享主机。资产名后缀 `-php-web` 表示「可直接解压到站点根目录的 Web 包」，用以区别于给程序直接调用的 CLI 资产。
 
 `cd` 到站点根目录（即 `index.php` 应落地的地方），执行：
 
 ```bash
 cd ~/domains/font.imhcg.cn/public_html && \
-  curl -fsSL https://github.com/hochenggang/WebFontSubsetter/releases/latest/download/font-subsetter.zip -o font-subsetter.zip && \
-  unzip -oq font-subsetter.zip && rm -f font-subsetter.zip && \
+  zip=font-subsetter-linux-amd64-php-web.zip && \
+  curl -fsSL "https://github.com/hochenggang/WebFontSubsetter/releases/latest/download/$zip" -o "$zip" && \
+  unzip -oq "$zip" && rm -f "$zip" && \
   chmod 755 bin/font-subset
 ```
 
@@ -57,12 +65,62 @@ var_dump(function_exists('exec'));  // true —— 部分主机默认禁用
 
 `exec()` 被禁用时页面会直接给出红色告警，不会让你对着一个必然失败的按钮反复点。
 
+## 独立 CLI（只需命令行裁剪）
+
+不想部署 Web 站点、只想要一个能裁剪字体的可执行文件时，直接取 Release 里的 CLI 资产：单个静态二进制、无 CGO、无运行时依赖，可离线跑在构建流程里。
+
+| 平台 | 资产 |
+|---|---|
+| Linux x86_64 | `font-subset-linux-amd64.tar.gz` |
+| Linux arm64（ARM 服务器 / Apple Silicon 容器） | `font-subset-linux-arm64.tar.gz` |
+| macOS Intel | `font-subset-darwin-amd64.tar.gz` |
+| macOS Apple Silicon | `font-subset-darwin-arm64.tar.gz` |
+| Windows x64 | `font-subset-windows-amd64.zip` |
+| Windows ARM64 | `font-subset-windows-arm64.zip` |
+
+```bash
+BASE=https://github.com/hochenggang/WebFontSubsetter/releases/latest/download
+curl -fsSL "$BASE/font-subset-linux-amd64.tar.gz" | tar -xz
+./font-subset-linux-amd64/font-subset --version
+```
+
+资产名不带版本号，`releases/latest/download/<资产>` 恒指向最新版，脚本里可以直接写死；同目录的 `SHA256SUMS.txt` 用于校验。归档内含二进制、`LICENSE` 与本仓库的 `SKILL.md`。
+
+### 命令行调用
+
+```bash
+font-subset \
+    --input fonts/NotoSansSC-Regular.ttf \
+    --text-file chars.txt \
+    --output out.woff2 \
+    --format woff2 \
+    --timeout 30
+```
+
+| 参数 | 必填 | 说明 |
+|---|---|---|
+| `--input` | ✅ | 原始字体（TTF / OTF / TTC），≤ 50MB |
+| `--text-file` | ✅ | UTF-8 字符集文件；不通过命令行传字符，避免参数长度与转义问题 |
+| `--output` | ✅ | 输出字体路径 |
+| `--format` | | `ttf` / `woff2`，默认 `woff2` |
+| `--timeout` | | 秒；`<= 0` 表示不限，默认 `30` |
+| `--version` | | 打印版本号后退出，CI 自检用 |
+
+退出码：`0` 成功 / `1` 未分类错误 / `2` 参数错误 / `3` 输入不可读 / `4` 子集化失败 / `5` 输出不可写 / `6` 超时。
+
+### 给 AI Agent 用
+
+[SKILL.md](SKILL.md) 是可直接装进 Agent 技能目录的单文件说明：判平台 → 下载对应资产 → 校验 → 解压 → 写字符集文件 → 子集化 → 校验输出魔数。它不依赖本仓库的任何其他文件，Agent 拿到资产即可自助完成一次本地裁剪。
+
 ## 目录结构
 
 ```text
 ├── index.php              # 入口与路由（只做环境初始化 + 分发）
 ├── config.example.json    # 配置模板；复制为 config.json 后生效
 ├── .htaccess              # 保护 config.json / app/ / cache/
+├── README.md              # 本文件
+├── API.md                 # HTTP API 参考（给程序与 Agent）
+├── SKILL.md               # Agent 技能说明：下载 CLI 并在本地子集化
 ├── app/                   # 应用模块（每个文件单一职责）
 │   ├── http.php           #   请求/响应原语、错误出口
 │   ├── config.php         #   配置加载与校验
@@ -71,11 +129,14 @@ var_dump(function_exists('exec'));  // true —— 部分主机默认禁用
 │   ├── subset.php         #   用例层：裁剪、CSS、临时文件、子进程
 │   └── ui.php             #   页面渲染
 ├── bin/
-│   └── font-subset        # Linux x86_64 部署产物（CI 编译）
+│   └── font-subset        # Linux x86_64 部署产物（CI 编译，与 CLI 资产同源）
 ├── fonts/                 # 字体库（.ttf / .otf，最多 2 层子目录）
 ├── cache/                 # 运行时生成：fonts.result + fonts.lock
-└── src/font-subset/       # Go 源码
-    ├── main.go            #   参数解析、退出码、超时看门狗
+├── .github/workflows/
+│   ├── ci.yml             #   PHP 语法检查 + Go 构建检查
+│   └── release.yml        #   各平台 CLI → Web 包 → Release（含 SHA256SUMS）
+└── src/font-subset/       # Go 源码（纯 Go，可任意交叉编译）
+    ├── main.go            #   参数解析、退出码、超时看门狗、--version
     ├── textfile.go        #   字符集文件读取（UTF-8 校验、去重、剔控制字符）
     └── subset.go          #   HarfBuzz 子集化 + WOFF2 编码
 ```
@@ -120,28 +181,19 @@ php -S 127.0.0.1:8080          # 访问 http://127.0.0.1:8080
 
 Windows 下会额外产出 `bin/font-subset.exe`，PHP 会按平台自动选用。
 
-### 命令行直接调用
+要在本机复刻某个平台的 CLI 资产（不依赖 CI）：
 
 ```bash
-bin/font-subset \
-    --input fonts/NotoSansSC-Regular.ttf \
-    --text-file chars.txt \
-    --output out.woff2 \
-    --format woff2 \
-    --timeout 30
+cd src/font-subset
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  go build -trimpath -ldflags="-s -w -X main.version=dev" -o ../../dist/font-subset-darwin-arm64 .
 ```
 
-| 参数 | 必填 | 说明 |
-|---|---|---|
-| `--input` | ✅ | 原始字体（TTF / OTF / TTC） |
-| `--text-file` | ✅ | UTF-8 字符集文件；不通过命令行传字符，避免参数长度与转义问题 |
-| `--output` | ✅ | 输出字体路径 |
-| `--format` | | `ttf` / `woff2`，默认 `woff2` |
-| `--timeout` | | 秒；`<= 0` 表示不限，默认 `30` |
-
-退出码：`0` 成功 / `1` 未分类错误 / `2` 参数错误 / `3` 输入不可读 / `4` 子集化失败 / `5` 输出不可写 / `6` 超时。
+命令行参数、退出码、各平台资产名见上文《独立 CLI》。`build.sh` 只负责 Web 部署用的 Linux 产物与本机测试二进制，不做多平台交叉编译。
 
 ## HTTP API
+
+> 面向程序与 AI Agent 的完整调用参考（实测示例、错误与重试建议）见 [API.md](API.md)。
 
 | 请求 | 说明 |
 |---|---|
@@ -184,11 +236,24 @@ curl -I https://font.example.com/config.json   # 期望 403
 
 ## 发布新版本
 
-打 tag 即自动编译 x86_64 发行包并创建 Release：
+打 tag 即自动编译全部产物并创建 Release：
 
 ```bash
-git tag v0.1.1 && git push origin v0.1.1
+git tag v0.1.4 && git push origin v0.1.4
 ```
+
+一次发布产出 **6 个平台 CLI + 1 个 Web 包 + 1 个校验文件**：
+
+| 资产 | 内容 |
+|---|---|
+| `font-subset-linux-amd64.tar.gz`<br>`font-subset-linux-arm64.tar.gz`<br>`font-subset-darwin-amd64.tar.gz`<br>`font-subset-darwin-arm64.tar.gz` | 各平台 CLI（含 `LICENSE`、`SKILL.md`） |
+| `font-subset-windows-amd64.zip`<br>`font-subset-windows-arm64.zip` | Windows CLI（`font-subset.exe`） |
+| `font-subsetter-linux-amd64-php-web.zip` | 解压到站点根目录即可用的 Web 部署包 |
+| `SHA256SUMS.txt` | 上述全部资产的 SHA-256 |
+
+构建流程是**一条链**：`cli` 矩阵编出六个平台 → `php-web` 取回 linux/amd64 的那个二进制塞进 `bin/` 打包 → `release` 汇总并上传。Web 包与 CLI 资产里的二进制来自同一次编译，不会出现两套版本。
+
+资产名不带版本号是刻意为之：`releases/latest/download/<资产>` 因此永远有效，脚本与 [SKILL.md](SKILL.md) 可以写死 URL。
 
 工作流也可手动触发（`Actions → Release → Run workflow`），此模式只产出 Artifact、不建 Release，便于验证构建。
 

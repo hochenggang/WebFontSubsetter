@@ -25,6 +25,9 @@ const (
 // defaultTimeoutSeconds 与 PHP 侧 config.json 的 timeoutSeconds 默认值保持一致。
 const defaultTimeoutSeconds = 30
 
+// version 由 CI 通过 -ldflags "-X main.version=..." 注入；本地直接 go build 时保持 dev。
+var version = "dev"
+
 var (
 	ErrUsage  = errors.New("invalid arguments")
 	ErrInput  = errors.New("cannot read input")
@@ -34,13 +37,19 @@ var (
 
 func main() {
 	var (
-		input    = flag.String("input", "", "原始字体文件（TTF/OTF/TTC）")
-		textFile = flag.String("text-file", "", "UTF-8 字符集文件")
-		output   = flag.String("output", "", "输出字体文件")
-		format   = flag.String("format", formatWOFF2, "输出格式：ttf / woff2")
-		timeout  = flag.Int("timeout", defaultTimeoutSeconds, "单次裁剪最长执行秒数，<=0 表示不限制")
+		input       = flag.String("input", "", "原始字体文件（TTF/OTF/TTC）")
+		textFile    = flag.String("text-file", "", "UTF-8 字符集文件")
+		output      = flag.String("output", "", "输出字体文件")
+		format      = flag.String("format", formatWOFF2, "输出格式：ttf / woff2")
+		timeout     = flag.Int("timeout", defaultTimeoutSeconds, "单次裁剪最长执行秒数，<=0 表示不限制")
+		showVersion = flag.Bool("version", false, "打印版本号后退出")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 
 	startTimeoutWatchdog(*timeout)
 

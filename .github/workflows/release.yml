@@ -1,7 +1,7 @@
 name: Release
 
-# 打 v* 标签即自动编译 linux/amd64 发行包并创建 Release；
-# 也支持手动触发（只产出 Artifact，不建 Release，便于验证构建）。
+# 打 v* 标签：编译各平台 CLI 与 PHP Web 部署包，一次性创建 Release。
+# 手动触发（workflow_dispatch）：只产出 Artifact、不建 Release，便于验证构建。
 on:
   push:
     tags:
@@ -12,9 +12,28 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: 构建 Linux x86_64 发行包
+  # ---------------------------------------------------------------
+  # 独立 CLI：HarfBuzz 子集化引擎编进单个静态二进制，六个平台
+  # ---------------------------------------------------------------
+  cli:
+    name: CLI ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -29,38 +48,135 @@ jobs:
         working-directory: src/font-subset
         env:
           CGO_ENABLED: '0'
-          GOOS: linux
-          GOARCH: amd64
-        run: |
-          mkdir -p ../../bin
-          go build -trimpath -ldflags="-s -w" -o ../../bin/font-subset .
-
-      - name: 组装发行包
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          rm -rf dist/pkg
-          mkdir -p dist/pkg/app dist/pkg/bin dist/pkg/fonts dist/pkg/cache
-          cp index.php .htaccess README.md config.example.json dist/pkg/
-          cp app/*.php dist/pkg/app/
-          cp fonts/README.txt dist/pkg/fonts/
-          cp bin/font-subset dist/pkg/bin/
-          chmod 755 dist/pkg/bin/font-subset
-          # 包内不带顶层目录，解压到站点根目录即可直接使用；
-          # 不加 -X，以保留 bin/font-subset 的可执行位
-          (cd dist/pkg && zip -r ../font-subsetter.zip \
-            index.php .htaccess README.md config.example.json app bin fonts cache)
-          unzip -l dist/font-subsetter.zip
+          # 纯 Go，无 CGO，因此可任意交叉编译成静态单文件
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-${GITHUB_SHA::7}"
+          fi
+          suffix=""
+          if [ "${GOOS}" = "windows" ]; then
+            suffix=".exe"
+          fi
+          mkdir -p ../../dist/bin
+          go build -trimpath -ldflags="-s -w -X main.version=${version}" \
+            -o "../../dist/bin/font-subset${suffix}" .
+          echo "built ${version} for ${GOOS}/${GOARCH}"
+
+      - name: 自检（只有 linux/amd64 能在本机直接执行）
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          set -euo pipefail
+          test -n "$(./dist/bin/font-subset --version)"
+          # 空参数必须走参数错误分支（退出码 2），而不是崩溃或静默成功
+          set +e
+          ./dist/bin/font-subset >/dev/null 2>&1
+          code=$?
+          set -e
+          test "${code}" -eq 2
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          asset="font-subset-${{ matrix.goos }}-${{ matrix.goarch }}"
+          rm -rf "dist/${asset}"
+          mkdir -p "dist/${asset}"
+          cp -r "dist/bin/." "dist/${asset}/"   # font-subset 或 font-subset.exe
+          cp LICENSE SKILL.md "dist/${asset}/"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            (cd dist && zip -qr "${asset}.zip" "${asset}")
+          else
+            chmod 755 "dist/${asset}/font-subset"
+            tar -czf "dist/${asset}.tar.gz" -C dist "${asset}"
+          fi
+          find dist -maxdepth 1 -type f -printf '%f %s bytes\n'
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: font-subsetter-linux-amd64
-          path: dist/font-subsetter.zip
+          name: font-subset-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/font-subset-${{ matrix.goos }}-${{ matrix.goarch }}.*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------
+  # PHP Web 部署包：沿用原产物，复用上面编好的 linux/amd64 二进制
+  # ---------------------------------------------------------------
+  php-web:
+    name: PHP Web 部署包 × linux/amd64
+    needs: cli
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 取回 linux/amd64 CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: font-subset-linux-amd64
+          path: dist/cli
+
+      - name: 组装发行包
+        run: |
+          set -euo pipefail
+          tar -xzf dist/cli/font-subset-linux-amd64.tar.gz -C dist/cli
+          rm -rf dist/pkg
+          mkdir -p dist/pkg/app dist/pkg/bin dist/pkg/fonts dist/pkg/cache
+          cp index.php .htaccess README.md SKILL.md config.example.json dist/pkg/
+          cp app/*.php dist/pkg/app/
+          cp fonts/README.txt dist/pkg/fonts/
+          # API.md 是可选文档：仓库里有就一并打包，没有也不影响站点可用
+          pkg_files="index.php .htaccess README.md SKILL.md config.example.json app bin fonts cache"
+          if [ -f API.md ]; then
+            cp API.md dist/pkg/
+            pkg_files="${pkg_files} API.md"
+          fi
+          # 用的是 CLI 发行包里的同一个二进制，避免两处编译结果不一致
+          install -m 755 dist/cli/font-subset-linux-amd64/font-subset dist/pkg/bin/font-subset
+          # 包内不带顶层目录，解压到站点根目录即可直接使用；
+          # 不加 -X，以保留 bin/font-subset 的可执行位
+          (cd dist/pkg && zip -r ../font-subsetter-linux-amd64-php-web.zip ${pkg_files})
+          unzip -l dist/font-subsetter-linux-amd64-php-web.zip
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: font-subsetter-linux-amd64-php-web
+          path: dist/font-subsetter-linux-amd64-php-web.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------
+  # Release：标签构建才创建，资产名不带版本号，latest/download 永远可用
+  # ---------------------------------------------------------------
+  release:
+    name: 创建 Release
+    needs: [cli, php-web]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 收集全部产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: 创建 Release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
+          # release job 没有 checkout，gh 拿不到 git remote，必须显式指定仓库
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/font-subsetter.zip \
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
             --title "$GITHUB_REF_NAME" --generate-notes
